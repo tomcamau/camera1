@@ -206,9 +206,13 @@ let dragStart = null;
 let monitoring = false;
 
 let prevGray = null; // Float array of ROI grayscale from previous sampled frame
-let lastActiveFrameTime = null;   // lần gần nhất 1 frame được coi là "đang động" (đủ % diện tích)
+let lastActiveFrameTime = null;   // lần gần nhất 1 frame được coi là "đang động" (đủ % diện tích, sau khi làm mượt)
 let continuousActiveStart = null; // thời điểm bắt đầu chuỗi frame động liên tục (để xác nhận trước khi công nhận "đang quay")
 let state = 'idle'; // idle | spinning | alert
+let lastSampleTime = 0;
+const SAMPLE_INTERVAL_MS = 150; // ~6-7 lần/giây, đủ để bắt chuyển động quạt, giảm nhiễu frame-to-frame
+const BUFFER_SIZE = 5; // số mẫu gần nhất dùng để "vote" quyết định có đang động hay không
+let activeBuffer = [];
 
 const sampleCanvas = document.createElement('canvas');
 const sctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
@@ -347,6 +351,8 @@ btnMonitor.addEventListener('click', () => {
     prevGray = null;
     lastActiveFrameTime = null;
     continuousActiveStart = null;
+    activeBuffer = [];
+    lastSampleTime = 0;
     setStatus('Đang giám sát — chờ chuyển động ban đầu...', 'idle');
     log('>> Bắt đầu giám sát.');
   } else {
@@ -362,6 +368,7 @@ btnReset.addEventListener('click', () => {
   lastActiveFrameTime = null;
   continuousActiveStart = null;
   prevGray = null;
+  activeBuffer = [];
   setStatus(monitoring ? 'Đang giám sát — chờ chuyển động...' : 'Đã dừng', 'idle');
   drawOverlay();
   log('Đã reset trạng thái.');
@@ -390,6 +397,11 @@ function loop() {
   if (drawingMode) return; // don't run detection while drawing
 
   if (roi && monitoring) {
+    const now = performance.now();
+    // Giới hạn tần suất lấy mẫu (~150ms/lần) — vừa đỡ tốn CPU, vừa giảm nhiễu frame-to-frame do camera tự điều chỉnh sáng/nét
+    if (now - lastSampleTime < SAMPLE_INTERVAL_MS) return;
+    lastSampleTime = now;
+
     const gray = sampleROIGray();
     if (prevGray && prevGray.length === gray.length) {
       // Bước 1: đếm số pixel thay đổi vượt ngưỡng "Độ nhạy pixel" (lọc nhiễu nhỏ từng pixel)
@@ -399,16 +411,24 @@ function loop() {
         if (Math.abs(gray[i] - prevGray[i]) > pixelThreshold) changedCount++;
       }
       // Bước 2: quy ra % diện tích ROI bị thay đổi — quạt quay thật sẽ chiếm 1 vùng lớn,
-      // côn trùng bay qua chỉ chiếm 1 phần rất nhỏ diện tích
+      // côn trùng bay qua hoặc nhiễu sáng chỉ chiếm 1 phần nhỏ/không ổn định
       const areaPercent = (changedCount / gray.length) * 100;
       const areaThreshold = parseFloat(areaPctSlider.value);
       scoreVal.textContent = areaPercent.toFixed(1) + '%';
       const pct = Math.min(100, (areaPercent / (areaThreshold * 2)) * 100);
       barFill.style.width = pct + '%';
-      barFill.classList.toggle('over', areaPercent < areaThreshold);
 
-      const isActiveFrame = areaPercent >= areaThreshold;
-      const now = performance.now();
+      // Bước 2b: LÀM MƯỢT — không quyết định "đang động" chỉ dựa vào 1 mẫu đơn lẻ,
+      // mà dựa vào ĐA SỐ trong vài mẫu gần nhất. 1 frame nhiễu (auto-exposure nháy sáng,
+      // 1 con muỗi bay ngang thoáng qua) sẽ không đủ để lật trạng thái.
+      const rawActive = areaPercent >= areaThreshold;
+      activeBuffer.push(rawActive);
+      if (activeBuffer.length > BUFFER_SIZE) activeBuffer.shift();
+      const votes = activeBuffer.filter(Boolean).length;
+      const isActiveFrame = activeBuffer.length >= BUFFER_SIZE && votes > BUFFER_SIZE / 2;
+
+      barFill.classList.toggle('over', !isActiveFrame);
+
       const confirmSec = parseFloat(confirmSecSlider.value);
       const stopSec = parseFloat(stopSecSlider.value);
 
