@@ -122,7 +122,7 @@
 <div class="wrap">
   <div>
     <h1>🌀 Demo giám sát chuyển động dàn quạt (mô phỏng bằng bánh xe)</h1>
-    <div class="sub">Bật camera → quay vào bánh xe → vẽ khung vùng theo dõi (ROI) → bấm bắt đầu. Đang quay = không báo. Đang quay mà dừng đột ngột = báo động.</div>
+    <div class="sub">Bật camera → quay vào bánh xe → vẽ khung vùng theo dõi (ROI) → bấm bắt đầu. Bản này đã thêm lọc theo % diện tích + thời gian xác nhận liên tục để giảm báo giả do côn trùng/nhiễu nhỏ bay qua khung hình.</div>
   </div>
 
   <div class="stage" id="stage">
@@ -144,18 +144,28 @@
       <span class="metric" id="thresholdVal">8</span>
     </div>
     <div class="row">
+      <label>% diện tích ROI tối thiểu phải động (lọc côn trùng nhỏ):</label>
+      <input type="range" id="areaPct" min="1" max="60" value="15">
+      <span class="metric" id="areaPctVal">15%</span>
+    </div>
+    <div class="row">
+      <label>Phải động liên tục bao lâu mới công nhận "đang quay" (giây):</label>
+      <input type="range" id="confirmSec" min="0.2" max="5" step="0.2" value="1">
+      <span class="metric" id="confirmSecVal">1.0s</span>
+    </div>
+    <div class="row">
       <label>Thời gian không động thì báo (giây):</label>
       <input type="range" id="stopSec" min="1" max="10" value="2">
       <span class="metric" id="stopSecVal">2s</span>
     </div>
     <div class="row">
-      <label style="min-width:90px">Mức chuyển động:</label>
+      <label style="min-width:110px">Diện tích đang động:</label>
       <div style="flex:1">
         <div class="bar-bg"><div class="bar-fill" id="barFill"></div></div>
       </div>
-      <span class="metric" id="scoreVal">0.0</span>
+      <span class="metric" id="scoreVal">0.0%</span>
     </div>
-    <div class="hint">Mẹo: nếu báo giả liên tục dù bánh xe vẫn quay, kéo "Độ nhạy" xuống thấp hơn (số nhỏ hơn). Nếu không phát hiện được lúc dừng, tăng độ nhạy lên hoặc giảm thời gian chờ báo.</div>
+    <div class="hint">Mẹo: nếu 1 con côn trùng bay qua vẫn làm nhận nhầm là "đang quay", tăng "% diện tích tối thiểu" lên và/hoặc tăng "thời gian xác nhận liên tục" — côn trùng chỉ gây động 1 chấm nhỏ trong khoảnh khắc ngắn nên sẽ không đạt đủ 2 điều kiện này. Nếu báo giả liên tục dù bánh xe vẫn quay đều, kéo "Độ nhạy pixel" xuống thấp hơn. Nếu không phát hiện được lúc dừng, giảm "thời gian chờ báo".</div>
   </div>
 
   <div class="panel">
@@ -177,6 +187,10 @@ const scoreVal = document.getElementById('scoreVal');
 const logEl = document.getElementById('log');
 const thresholdSlider = document.getElementById('threshold');
 const thresholdVal = document.getElementById('thresholdVal');
+const areaPctSlider = document.getElementById('areaPct');
+const areaPctVal = document.getElementById('areaPctVal');
+const confirmSecSlider = document.getElementById('confirmSec');
+const confirmSecVal = document.getElementById('confirmSecVal');
 const stopSecSlider = document.getElementById('stopSec');
 const stopSecVal = document.getElementById('stopSecVal');
 
@@ -192,7 +206,8 @@ let dragStart = null;
 let monitoring = false;
 
 let prevGray = null; // Float array of ROI grayscale from previous sampled frame
-let lastMotionTime = null;
+let lastActiveFrameTime = null;   // lần gần nhất 1 frame được coi là "đang động" (đủ % diện tích)
+let continuousActiveStart = null; // thời điểm bắt đầu chuỗi frame động liên tục (để xác nhận trước khi công nhận "đang quay")
 let state = 'idle'; // idle | spinning | alert
 
 const sampleCanvas = document.createElement('canvas');
@@ -213,6 +228,8 @@ function setStatus(text, cls) {
 }
 
 thresholdSlider.addEventListener('input', () => thresholdVal.textContent = thresholdSlider.value);
+areaPctSlider.addEventListener('input', () => areaPctVal.textContent = areaPctSlider.value + '%');
+confirmSecSlider.addEventListener('input', () => confirmSecVal.textContent = parseFloat(confirmSecSlider.value).toFixed(1) + 's');
 stopSecSlider.addEventListener('input', () => stopSecVal.textContent = stopSecSlider.value + 's');
 
 btnStart.addEventListener('click', async () => {
@@ -271,12 +288,14 @@ function drawOverlay(tempRect) {
   }
 }
 
-overlay.addEventListener('mousedown', (e) => {
+function roiPointerDown(e) {
   if (!drawingMode) return;
+  e.preventDefault();
   dragStart = getCanvasPos(e);
-});
-overlay.addEventListener('mousemove', (e) => {
+}
+function roiPointerMove(e) {
   if (!drawingMode || !dragStart) return;
+  e.preventDefault();
   const p = getCanvasPos(e);
   const r = {
     x: Math.min(dragStart.x, p.x),
@@ -285,19 +304,17 @@ overlay.addEventListener('mousemove', (e) => {
     h: Math.abs(p.y - dragStart.y)
   };
   drawOverlay(r);
-});
-overlay.addEventListener('mouseup', (e) => {
+  lastDraftRect = r;
+}
+function roiPointerUp(e) {
   if (!drawingMode || !dragStart) return;
-  const p = getCanvasPos(e);
-  const r = {
-    x: Math.min(dragStart.x, p.x),
-    y: Math.min(dragStart.y, p.y),
-    w: Math.abs(p.x - dragStart.x),
-    h: Math.abs(p.y - dragStart.y)
-  };
+  e.preventDefault();
+  const r = lastDraftRect;
   dragStart = null;
-  if (r.w < 15 || r.h < 15) {
-    log('Vùng vẽ quá nhỏ, hãy thử lại.', 'evt-alert');
+  lastDraftRect = null;
+  if (!r || r.w < 15 || r.h < 15) {
+    log('Vùng vẽ quá nhỏ — hãy chạm và RÊ ngón tay (giữ, kéo, rồi thả) thay vì chạm 1 điểm.', 'evt-alert');
+    drawOverlay();
     return;
   }
   roi = r;
@@ -306,7 +323,18 @@ overlay.addEventListener('mouseup', (e) => {
   btnMonitor.disabled = false;
   setStatus('Đã đặt vùng theo dõi — bấm "Bắt đầu giám sát"', 'idle');
   log('Đã thiết lập vùng theo dõi (ROI).');
-});
+}
+let lastDraftRect = null;
+
+// Mouse (desktop)
+overlay.addEventListener('mousedown', roiPointerDown);
+overlay.addEventListener('mousemove', roiPointerMove);
+overlay.addEventListener('mouseup', roiPointerUp);
+
+// Touch (mobile)
+overlay.addEventListener('touchstart', roiPointerDown, { passive: false });
+overlay.addEventListener('touchmove', roiPointerMove, { passive: false });
+overlay.addEventListener('touchend', roiPointerUp, { passive: false });
 
 btnMonitor.addEventListener('click', () => {
   if (!roi) return;
@@ -317,7 +345,8 @@ btnMonitor.addEventListener('click', () => {
     btnDrawRoi.disabled = true;
     state = 'idle';
     prevGray = null;
-    lastMotionTime = null;
+    lastActiveFrameTime = null;
+    continuousActiveStart = null;
     setStatus('Đang giám sát — chờ chuyển động ban đầu...', 'idle');
     log('>> Bắt đầu giám sát.');
   } else {
@@ -330,7 +359,8 @@ btnMonitor.addEventListener('click', () => {
 
 btnReset.addEventListener('click', () => {
   state = 'idle';
-  lastMotionTime = null;
+  lastActiveFrameTime = null;
+  continuousActiveStart = null;
   prevGray = null;
   setStatus(monitoring ? 'Đang giám sát — chờ chuyển động...' : 'Đã dừng', 'idle');
   drawOverlay();
@@ -362,35 +392,45 @@ function loop() {
   if (roi && monitoring) {
     const gray = sampleROIGray();
     if (prevGray && prevGray.length === gray.length) {
-      let diffSum = 0;
+      // Bước 1: đếm số pixel thay đổi vượt ngưỡng "Độ nhạy pixel" (lọc nhiễu nhỏ từng pixel)
+      const pixelThreshold = parseFloat(thresholdSlider.value);
+      let changedCount = 0;
       for (let i = 0; i < gray.length; i++) {
-        diffSum += Math.abs(gray[i] - prevGray[i]);
+        if (Math.abs(gray[i] - prevGray[i]) > pixelThreshold) changedCount++;
       }
-      const score = diffSum / gray.length; // avg per-pixel brightness change 0-255ish
-      scoreVal.textContent = score.toFixed(1);
-      const threshold = parseFloat(thresholdSlider.value);
-      const pct = Math.min(100, (score / (threshold * 2)) * 100);
+      // Bước 2: quy ra % diện tích ROI bị thay đổi — quạt quay thật sẽ chiếm 1 vùng lớn,
+      // côn trùng bay qua chỉ chiếm 1 phần rất nhỏ diện tích
+      const areaPercent = (changedCount / gray.length) * 100;
+      const areaThreshold = parseFloat(areaPctSlider.value);
+      scoreVal.textContent = areaPercent.toFixed(1) + '%';
+      const pct = Math.min(100, (areaPercent / (areaThreshold * 2)) * 100);
       barFill.style.width = pct + '%';
-      barFill.className = 'bar-fill' + (score > threshold ? '' : ' over');
-      // note: bar green when under isn't ideal wording, fix below
-      barFill.classList.toggle('over', score <= threshold && state === 'spinning');
+      barFill.classList.toggle('over', areaPercent < areaThreshold);
 
+      const isActiveFrame = areaPercent >= areaThreshold;
       const now = performance.now();
-      if (score > threshold) {
-        lastMotionTime = now;
-        if (state !== 'spinning') {
+      const confirmSec = parseFloat(confirmSecSlider.value);
+      const stopSec = parseFloat(stopSecSlider.value);
+
+      if (isActiveFrame) {
+        lastActiveFrameTime = now;
+        // Bước 3: yêu cầu vùng động đủ lớn phải duy trì LIÊN TỤC trong confirmSec giây
+        // mới công nhận là "đang quay" — 1 chớp động ngắn của côn trùng sẽ không đạt điều kiện này
+        if (continuousActiveStart === null) continuousActiveStart = now;
+        const activeStreak = (now - continuousActiveStart) / 1000;
+        if (state !== 'spinning' && activeStreak >= confirmSec) {
           state = 'spinning';
           setStatus('✅ Đang quay bình thường', 'spinning');
-          log('Bánh xe bắt đầu quay — trạng thái bình thường.', 'evt-ok');
+          log(`Xác nhận đang quay (đã động liên tục ${confirmSec}s, diện tích ${areaPercent.toFixed(0)}%).`, 'evt-ok');
         }
       } else {
-        if (state === 'spinning' && lastMotionTime !== null) {
-          const stopSec = parseFloat(stopSecSlider.value);
-          const elapsed = (now - lastMotionTime) / 1000;
+        continuousActiveStart = null; // mất chuỗi liên tục -> phải xác nhận lại từ đầu
+        if (state === 'spinning' && lastActiveFrameTime !== null) {
+          const elapsed = (now - lastActiveFrameTime) / 1000;
           if (elapsed >= stopSec) {
             state = 'alert';
             setStatus('🚨 CẢNH BÁO: Bánh xe đã dừng!', 'alert');
-            log(`CẢNH BÁO: không phát hiện chuyển động trong ${stopSec}s — nghi ngờ dừng/sự cố!`, 'evt-alert');
+            log(`CẢNH BÁO: không phát hiện đủ diện tích chuyển động trong ${stopSec}s — nghi ngờ dừng/sự cố!`, 'evt-alert');
             beep();
           }
         }
