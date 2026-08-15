@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<title>Demo: Giám sát chuyển động dàn quạt (mô phỏng bằng bánh xe)</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0f1115;
+    color: #e6e8ec;
+    padding: 16px;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: #9aa1ab; font-size: 13px; margin-bottom: 16px; }
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    max-width: 720px;
+    margin: 0 auto;
+  }
+  .stage {
+    position: relative;
+    width: 100%;
+    background: #000;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 3px solid #262a33;
+    transition: border-color 0.2s;
+  }
+  .stage.alert { border-color: #ff3b3b; }
+  video, canvas.overlay {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  canvas.overlay {
+    position: absolute;
+    top: 0; left: 0;
+    cursor: crosshair;
+  }
+  .status-banner {
+    position: absolute;
+    top: 8px; left: 8px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    background: rgba(0,0,0,0.55);
+  }
+  .status-banner.idle { color: #9aa1ab; }
+  .status-banner.spinning { color: #3ddc84; }
+  .status-banner.alert { color: #ff5c5c; background: rgba(120,0,0,0.6); animation: blink 0.8s infinite; }
+  @keyframes blink { 50% { opacity: 0.4; } }
+
+  .panel {
+    background: #171a21;
+    border: 1px solid #262a33;
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .row:last-child { margin-bottom: 0; }
+  button {
+    background: #2563eb;
+    color: white;
+    border: none;
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.secondary { background: #2a2f3a; }
+  button.danger { background: #dc2626; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  label { font-size: 13px; color: #b6bcc6; }
+  input[type=range] { width: 140px; vertical-align: middle; }
+  .metric {
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    color: #9aa1ab;
+  }
+  .bar-bg {
+    width: 100%;
+    height: 8px;
+    background: #262a33;
+    border-radius: 4px;
+    overflow: hidden;
+    margin-top: 6px;
+  }
+  .bar-fill {
+    height: 100%;
+    background: #3ddc84;
+    width: 0%;
+    transition: width 0.1s linear;
+  }
+  .bar-fill.over { background: #ff5c5c; }
+  #log {
+    font-size: 12px;
+    color: #b6bcc6;
+    max-height: 140px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column-reverse;
+  }
+  #log div { padding: 3px 0; border-bottom: 1px solid #1f232c; }
+  #log div.evt-alert { color: #ff8080; }
+  #log div.evt-ok { color: #6fe3a0; }
+  .hint { font-size: 12px; color: #7c8290; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div>
+    <h1>🌀 Demo giám sát chuyển động dàn quạt (mô phỏng bằng bánh xe)</h1>
+    <div class="sub">Bật camera → quay vào bánh xe → vẽ khung vùng theo dõi (ROI) → bấm bắt đầu. Đang quay = không báo. Đang quay mà dừng đột ngột = báo động.</div>
+  </div>
+
+  <div class="stage" id="stage">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas class="overlay" id="overlay"></canvas>
+    <div class="status-banner idle" id="statusBanner">Chưa bật camera</div>
+  </div>
+
+  <div class="panel">
+    <div class="row">
+      <button id="btnStart">1. Bật camera</button>
+      <button id="btnDrawRoi" class="secondary" disabled>2. Vẽ vùng theo dõi (ROI)</button>
+      <button id="btnMonitor" class="secondary" disabled>3. Bắt đầu giám sát</button>
+      <button id="btnReset" class="danger" disabled>Xoá cảnh báo / Reset</button>
+    </div>
+    <div class="row">
+      <label>Độ nhạy phát hiện chuyển động:</label>
+      <input type="range" id="threshold" min="1" max="40" value="8">
+      <span class="metric" id="thresholdVal">8</span>
+    </div>
+    <div class="row">
+      <label>Thời gian không động thì báo (giây):</label>
+      <input type="range" id="stopSec" min="1" max="10" value="2">
+      <span class="metric" id="stopSecVal">2s</span>
+    </div>
+    <div class="row">
+      <label style="min-width:90px">Mức chuyển động:</label>
+      <div style="flex:1">
+        <div class="bar-bg"><div class="bar-fill" id="barFill"></div></div>
+      </div>
+      <span class="metric" id="scoreVal">0.0</span>
+    </div>
+    <div class="hint">Mẹo: nếu báo giả liên tục dù bánh xe vẫn quay, kéo "Độ nhạy" xuống thấp hơn (số nhỏ hơn). Nếu không phát hiện được lúc dừng, tăng độ nhạy lên hoặc giảm thời gian chờ báo.</div>
+  </div>
+
+  <div class="panel">
+    <div class="row" style="margin-bottom:6px;">
+      <label style="font-weight:600; color:#e6e8ec;">Nhật ký sự kiện</label>
+    </div>
+    <div id="log"></div>
+  </div>
+</div>
+
+<script>
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlay');
+const octx = overlay.getContext('2d');
+const stage = document.getElementById('stage');
+const statusBanner = document.getElementById('statusBanner');
+const barFill = document.getElementById('barFill');
+const scoreVal = document.getElementById('scoreVal');
+const logEl = document.getElementById('log');
+const thresholdSlider = document.getElementById('threshold');
+const thresholdVal = document.getElementById('thresholdVal');
+const stopSecSlider = document.getElementById('stopSec');
+const stopSecVal = document.getElementById('stopSecVal');
+
+const btnStart = document.getElementById('btnStart');
+const btnDrawRoi = document.getElementById('btnDrawRoi');
+const btnMonitor = document.getElementById('btnMonitor');
+const btnReset = document.getElementById('btnReset');
+
+let stream = null;
+let roi = null; // {x,y,w,h} in video pixel coords
+let drawingMode = false;
+let dragStart = null;
+let monitoring = false;
+
+let prevGray = null; // Float array of ROI grayscale from previous sampled frame
+let lastMotionTime = null;
+let state = 'idle'; // idle | spinning | alert
+
+const sampleCanvas = document.createElement('canvas');
+const sctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+
+function log(msg, cls) {
+  const d = document.createElement('div');
+  const t = new Date().toLocaleTimeString('vi-VN');
+  d.textContent = `[${t}] ${msg}`;
+  if (cls) d.className = cls;
+  logEl.appendChild(d);
+}
+
+function setStatus(text, cls) {
+  statusBanner.textContent = text;
+  statusBanner.className = 'status-banner ' + cls;
+  stage.classList.toggle('alert', cls === 'alert');
+}
+
+thresholdSlider.addEventListener('input', () => thresholdVal.textContent = thresholdSlider.value);
+stopSecSlider.addEventListener('input', () => stopSecVal.textContent = stopSecSlider.value + 's');
+
+btnStart.addEventListener('click', async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+  } catch (e) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    } catch (e2) {
+      log('Không thể mở camera: ' + e2.message, 'evt-alert');
+      alert('Không mở được camera. Hãy cấp quyền camera cho trang này và thử lại.');
+      return;
+    }
+  }
+  video.srcObject = stream;
+  await video.play();
+  overlay.width = video.videoWidth;
+  overlay.height = video.videoHeight;
+  sampleCanvas.width = video.videoWidth;
+  sampleCanvas.height = video.videoHeight;
+  setStatus('Camera đang bật — chưa có vùng theo dõi', 'idle');
+  btnStart.disabled = true;
+  btnDrawRoi.disabled = false;
+  log('Camera đã bật (' + video.videoWidth + 'x' + video.videoHeight + ')');
+});
+
+btnDrawRoi.addEventListener('click', () => {
+  drawingMode = true;
+  roi = null;
+  monitoring = false;
+  btnMonitor.disabled = true;
+  setStatus('Hãy kéo chuột trên hình để khoanh vùng bánh xe', 'idle');
+});
+
+function getCanvasPos(evt) {
+  const rect = overlay.getBoundingClientRect();
+  const scaleX = overlay.width / rect.width;
+  const scaleY = overlay.height / rect.height;
+  const clientX = evt.touches ? evt.touches[0].clientX : evt.clientX;
+  const clientY = evt.touches ? evt.touches[0].clientY : evt.clientY;
+  return {
+    x: (clientX - rect.left) * scaleX,
+    y: (clientY - rect.top) * scaleY
+  };
+}
+
+function drawOverlay(tempRect) {
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  const r = tempRect || roi;
+  if (r) {
+    octx.strokeStyle = state === 'alert' ? '#ff3b3b' : '#3ddc84';
+    octx.lineWidth = 3;
+    octx.strokeRect(r.x, r.y, r.w, r.h);
+    octx.fillStyle = state === 'alert' ? 'rgba(255,59,59,0.15)' : 'rgba(61,220,132,0.12)';
+    octx.fillRect(r.x, r.y, r.w, r.h);
+  }
+}
+
+overlay.addEventListener('mousedown', (e) => {
+  if (!drawingMode) return;
+  dragStart = getCanvasPos(e);
+});
+overlay.addEventListener('mousemove', (e) => {
+  if (!drawingMode || !dragStart) return;
+  const p = getCanvasPos(e);
+  const r = {
+    x: Math.min(dragStart.x, p.x),
+    y: Math.min(dragStart.y, p.y),
+    w: Math.abs(p.x - dragStart.x),
+    h: Math.abs(p.y - dragStart.y)
+  };
+  drawOverlay(r);
+});
+overlay.addEventListener('mouseup', (e) => {
+  if (!drawingMode || !dragStart) return;
+  const p = getCanvasPos(e);
+  const r = {
+    x: Math.min(dragStart.x, p.x),
+    y: Math.min(dragStart.y, p.y),
+    w: Math.abs(p.x - dragStart.x),
+    h: Math.abs(p.y - dragStart.y)
+  };
+  dragStart = null;
+  if (r.w < 15 || r.h < 15) {
+    log('Vùng vẽ quá nhỏ, hãy thử lại.', 'evt-alert');
+    return;
+  }
+  roi = r;
+  drawingMode = false;
+  drawOverlay();
+  btnMonitor.disabled = false;
+  setStatus('Đã đặt vùng theo dõi — bấm "Bắt đầu giám sát"', 'idle');
+  log('Đã thiết lập vùng theo dõi (ROI).');
+});
+
+btnMonitor.addEventListener('click', () => {
+  if (!roi) return;
+  monitoring = !monitoring;
+  if (monitoring) {
+    btnMonitor.textContent = 'Tạm dừng giám sát';
+    btnReset.disabled = false;
+    btnDrawRoi.disabled = true;
+    state = 'idle';
+    prevGray = null;
+    lastMotionTime = null;
+    setStatus('Đang giám sát — chờ chuyển động ban đầu...', 'idle');
+    log('>> Bắt đầu giám sát.');
+  } else {
+    btnMonitor.textContent = '3. Bắt đầu giám sát';
+    btnDrawRoi.disabled = false;
+    setStatus('Đã tạm dừng giám sát (không báo động)', 'idle');
+    log('>> Tạm dừng giám sát.');
+  }
+});
+
+btnReset.addEventListener('click', () => {
+  state = 'idle';
+  lastMotionTime = null;
+  prevGray = null;
+  setStatus(monitoring ? 'Đang giám sát — chờ chuyển động...' : 'Đã dừng', 'idle');
+  drawOverlay();
+  log('Đã reset trạng thái.');
+});
+
+function sampleROIGray() {
+  sctx.drawImage(video, 0, 0, sampleCanvas.width, sampleCanvas.height);
+  const { x, y, w, h } = roi;
+  const rx = Math.max(0, Math.round(x));
+  const ry = Math.max(0, Math.round(y));
+  const rw = Math.max(1, Math.round(w));
+  const rh = Math.max(1, Math.round(h));
+  const data = sctx.getImageData(rx, ry, rw, rh).data;
+  // Downsample for speed: build grayscale array
+  const gray = new Float32Array(rw * rh);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    gray[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+  }
+  return gray;
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!video.videoWidth) return;
+
+  if (drawingMode) return; // don't run detection while drawing
+
+  if (roi && monitoring) {
+    const gray = sampleROIGray();
+    if (prevGray && prevGray.length === gray.length) {
+      let diffSum = 0;
+      for (let i = 0; i < gray.length; i++) {
+        diffSum += Math.abs(gray[i] - prevGray[i]);
+      }
+      const score = diffSum / gray.length; // avg per-pixel brightness change 0-255ish
+      scoreVal.textContent = score.toFixed(1);
+      const threshold = parseFloat(thresholdSlider.value);
+      const pct = Math.min(100, (score / (threshold * 2)) * 100);
+      barFill.style.width = pct + '%';
+      barFill.className = 'bar-fill' + (score > threshold ? '' : ' over');
+      // note: bar green when under isn't ideal wording, fix below
+      barFill.classList.toggle('over', score <= threshold && state === 'spinning');
+
+      const now = performance.now();
+      if (score > threshold) {
+        lastMotionTime = now;
+        if (state !== 'spinning') {
+          state = 'spinning';
+          setStatus('✅ Đang quay bình thường', 'spinning');
+          log('Bánh xe bắt đầu quay — trạng thái bình thường.', 'evt-ok');
+        }
+      } else {
+        if (state === 'spinning' && lastMotionTime !== null) {
+          const stopSec = parseFloat(stopSecSlider.value);
+          const elapsed = (now - lastMotionTime) / 1000;
+          if (elapsed >= stopSec) {
+            state = 'alert';
+            setStatus('🚨 CẢNH BÁO: Bánh xe đã dừng!', 'alert');
+            log(`CẢNH BÁO: không phát hiện chuyển động trong ${stopSec}s — nghi ngờ dừng/sự cố!`, 'evt-alert');
+            beep();
+          }
+        }
+      }
+      drawOverlay();
+    }
+    prevGray = gray;
+  }
+}
+requestAnimationFrame(loop);
+
+function beep() {
+  try {
+    const ctxA = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ctxA.createOscillator();
+    const g = ctxA.createGain();
+    o.type = 'square';
+    o.frequency.value = 880;
+    g.gain.value = 0.15;
+    o.connect(g); g.connect(ctxA.destination);
+    o.start();
+    setTimeout(() => { o.stop(); ctxA.close(); }, 350);
+  } catch (e) {}
+}
+</script>
+</body>
+</html>
