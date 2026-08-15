@@ -149,6 +149,11 @@
       <span class="metric" id="areaPctVal">15%</span>
     </div>
     <div class="row">
+      <label>Số lần đổi hướng tối thiểu trong ~1.8s (lọc côn trùng bay 1 lần, chỉ giữ chuyển động lặp lại như quạt quay):</label>
+      <input type="range" id="periodicity" min="0" max="8" value="3">
+      <span class="metric" id="periodicityVal">3</span>
+    </div>
+    <div class="row">
       <label>Phải động liên tục bao lâu mới công nhận "đang quay" (giây):</label>
       <input type="range" id="confirmSec" min="0.2" max="5" step="0.2" value="1">
       <span class="metric" id="confirmSecVal">1.0s</span>
@@ -165,7 +170,7 @@
       </div>
       <span class="metric" id="scoreVal">0.0%</span>
     </div>
-    <div class="hint">Mẹo: nếu 1 con côn trùng bay qua vẫn làm nhận nhầm là "đang quay", tăng "% diện tích tối thiểu" lên và/hoặc tăng "thời gian xác nhận liên tục" — côn trùng chỉ gây động 1 chấm nhỏ trong khoảnh khắc ngắn nên sẽ không đạt đủ 2 điều kiện này. Nếu báo giả liên tục dù bánh xe vẫn quay đều, kéo "Độ nhạy pixel" xuống thấp hơn. Nếu không phát hiện được lúc dừng, giảm "thời gian chờ báo".</div>
+    <div class="hint">Mẹo: nếu côn trùng/vật lạ bay qua vẫn bị nhận nhầm là "đang quay", tăng "Số lần đổi hướng tối thiểu" lên (yêu cầu tín hiệu phải dao động lặp lại nhiều lần hơn mới tính là quạt thật) và/hoặc tăng "% diện tích tối thiểu". Nếu báo giả liên tục dù bánh xe vẫn quay đều, kéo "Độ nhạy pixel" xuống thấp hơn hoặc giảm "Số lần đổi hướng" xuống. Nếu không phát hiện được lúc dừng, giảm "thời gian chờ báo".</div>
   </div>
 
   <div class="panel">
@@ -189,6 +194,8 @@ const thresholdSlider = document.getElementById('threshold');
 const thresholdVal = document.getElementById('thresholdVal');
 const areaPctSlider = document.getElementById('areaPct');
 const areaPctVal = document.getElementById('areaPctVal');
+const periodicitySlider = document.getElementById('periodicity');
+const periodicityVal = document.getElementById('periodicityVal');
 const confirmSecSlider = document.getElementById('confirmSec');
 const confirmSecVal = document.getElementById('confirmSecVal');
 const stopSecSlider = document.getElementById('stopSec');
@@ -210,6 +217,11 @@ let lastActiveFrameTime = null;   // lần gần nhất 1 frame được coi là
 let continuousActiveStart = null; // thời điểm bắt đầu chuỗi frame động liên tục (để xác nhận trước khi công nhận "đang quay")
 let state = 'idle'; // idle | spinning | alert
 let lastSampleTime = 0;
+// Theo dõi TÍN HIỆU TỔNG (chỉ 1 số/frame, rất nhẹ) để phân biệt dao động LẶP LẠI (quạt quay)
+// với 1 cú tăng đột biến rồi thôi (côn trùng bay ngang 1 lần). Nhẹ hơn nhiều so với lưu lịch sử từng pixel.
+let areaHistory = [];         // % diện tích thay đổi của N mẫu gần nhất
+const PERIODIC_WINDOW = 12;   // 12 mẫu x 150ms ≈ 1.8s cửa sổ xét chu kỳ
+const PIXEL_STRIDE = 2;       // chỉ xét 1/2 số pixel theo cả 2 chiều (giảm ~75% khối lượng tính) — vẫn đủ chính xác cho việc phát hiện chuyển động vùng lớn
 const SAMPLE_INTERVAL_MS = 150; // ~6-7 lần/giây, đủ để bắt chuyển động quạt, giảm nhiễu frame-to-frame
 const BUFFER_SIZE = 5; // số mẫu gần nhất dùng để "vote" quyết định có đang động hay không
 let activeBuffer = [];
@@ -233,6 +245,7 @@ function setStatus(text, cls) {
 
 thresholdSlider.addEventListener('input', () => thresholdVal.textContent = thresholdSlider.value);
 areaPctSlider.addEventListener('input', () => areaPctVal.textContent = areaPctSlider.value + '%');
+periodicitySlider.addEventListener('input', () => periodicityVal.textContent = periodicitySlider.value);
 confirmSecSlider.addEventListener('input', () => confirmSecVal.textContent = parseFloat(confirmSecSlider.value).toFixed(1) + 's');
 stopSecSlider.addEventListener('input', () => stopSecVal.textContent = stopSecSlider.value + 's');
 
@@ -374,6 +387,7 @@ btnMonitor.addEventListener('click', () => {
     lastActiveFrameTime = null;
     continuousActiveStart = null;
     activeBuffer = [];
+    areaHistory = [];
     lastSampleTime = 0;
     setStatus('Đang giám sát — chờ chuyển động ban đầu...', 'idle');
     log('>> Bắt đầu giám sát.');
@@ -391,6 +405,7 @@ btnReset.addEventListener('click', () => {
   continuousActiveStart = null;
   prevGray = null;
   activeBuffer = [];
+  areaHistory = [];
   setStatus(monitoring ? 'Đang giám sát — chờ chuyển động...' : 'Đã dừng', 'idle');
   drawOverlay();
   log('Đã reset trạng thái.');
@@ -404,10 +419,18 @@ function sampleROIGray() {
   const rw = Math.max(1, Math.round(w));
   const rh = Math.max(1, Math.round(h));
   const data = sctx.getImageData(rx, ry, rw, rh).data;
-  // Downsample for speed: build grayscale array
-  const gray = new Float32Array(rw * rh);
-  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    gray[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+  // Tối ưu: chỉ lấy mẫu 1/PIXEL_STRIDE số pixel theo mỗi chiều (VD stride=2 -> giảm ~75% khối lượng
+  // tính toán mỗi frame) — với mục đích phát hiện vùng chuyển động lớn (cánh quạt), không cần
+  // độ phân giải đầy đủ, giảm tải rất nhiều cho điện thoại mà độ chính xác gần như không đổi.
+  const outW = Math.max(1, Math.ceil(rw / PIXEL_STRIDE));
+  const outH = Math.max(1, Math.ceil(rh / PIXEL_STRIDE));
+  const gray = new Float32Array(outW * outH);
+  let p = 0;
+  for (let yy = 0; yy < rh; yy += PIXEL_STRIDE) {
+    for (let xx = 0; xx < rw; xx += PIXEL_STRIDE) {
+      const idx = (yy * rw + xx) * 4;
+      gray[p++] = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+    }
   }
   return gray;
 }
@@ -440,14 +463,36 @@ function loop() {
       const pct = Math.min(100, (areaPercent / (areaThreshold * 2)) * 100);
       barFill.style.width = pct + '%';
 
-      // Bước 2b: LÀM MƯỢT — không quyết định "đang động" chỉ dựa vào 1 mẫu đơn lẻ,
+      // Bước 2b: TÍNH CHU KỲ (periodicity) — chỉ lưu 1 con số/frame nên rất nhẹ.
+      // Cánh quạt quay tạo tín hiệu % diện tích dao động LÊN-XUỐNG liên tục quanh 1 mức trung bình
+      // (mỗi khi cánh/nan quạt đi qua). Côn trùng bay ngang chỉ tạo 1 cú tăng đột biến rồi tắt hẳn —
+      // tín hiệu không dao động qua lại nhiều lần. Đếm số lần tín hiệu "đổi hướng" quanh mức trung bình.
+      areaHistory.push(areaPercent);
+      if (areaHistory.length > PERIODIC_WINDOW) areaHistory.shift();
+      let periodicityScore = 0;
+      if (areaHistory.length >= 4) {
+        const mean = areaHistory.reduce((a, b) => a + b, 0) / areaHistory.length;
+        let prevSide = null;
+        for (let i = 0; i < areaHistory.length; i++) {
+          const side = areaHistory[i] >= mean ? 1 : -1;
+          if (prevSide !== null && side !== prevSide) periodicityScore++;
+          prevSide = side;
+        }
+      }
+      const minCrossings = parseFloat(periodicitySlider ? periodicitySlider.value : 3);
+
+      // Bước 2c: LÀM MƯỢT — không quyết định "đang động" chỉ dựa vào 1 mẫu đơn lẻ,
       // mà dựa vào ĐA SỐ trong vài mẫu gần nhất. 1 frame nhiễu (auto-exposure nháy sáng,
       // 1 con muỗi bay ngang thoáng qua) sẽ không đủ để lật trạng thái.
       const rawActive = areaPercent >= areaThreshold;
       activeBuffer.push(rawActive);
       if (activeBuffer.length > BUFFER_SIZE) activeBuffer.shift();
       const votes = activeBuffer.filter(Boolean).length;
-      const isActiveFrame = activeBuffer.length >= BUFFER_SIZE && votes > BUFFER_SIZE / 2;
+      const smoothedActive = activeBuffer.length >= BUFFER_SIZE && votes > BUFFER_SIZE / 2;
+
+      // Chỉ công nhận "đang động thật" khi VỪA đủ diện tích (đã làm mượt) VỪA có tính chu kỳ đủ
+      // (đã tích luỹ đủ dữ liệu để đánh giá chu kỳ). Điều này lọc được côn trùng dù bay chậm/lượn lâu.
+      const isActiveFrame = smoothedActive && (areaHistory.length < PERIODIC_WINDOW || periodicityScore >= minCrossings);
 
       barFill.classList.toggle('over', !isActiveFrame);
 
