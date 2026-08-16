@@ -74,6 +74,7 @@
   }
   @keyframes scan{0%{top:6%;} 50%{top:94%;} 100%{top:6%;}}
   @media (prefers-reduced-motion:reduce){#scanline{animation:none; top:50%;}}
+  #stage.image-mode #scanline{display:none;}
 
   .corner{position:absolute; width:22px; height:22px; border:2px solid var(--aqua-glow); opacity:0.8; pointer-events:none;}
   .corner.tl{top:12px; left:12px; border-right:none; border-bottom:none; border-top-left-radius:8px;}
@@ -110,6 +111,19 @@
     max-width:120px; text-align:right; line-height:1.3;
   }
   #densityChip.warn{border-color:rgba(245,166,35,0.6); color:var(--amber);}
+
+  #imageNavChip{
+    position:absolute; top:52px; right:12px;
+    display:flex; align-items:center; gap:8px;
+    padding:5px 8px; border-radius:20px; font-size:11px; font-weight:700;
+    background:rgba(7,33,31,0.72); backdrop-filter:blur(6px); border:1px solid var(--line); color:var(--sand);
+  }
+  #imageNavChip .nav-arrow{
+    width:22px; height:22px; border-radius:50%; border:none; cursor:pointer;
+    background:rgba(242,233,216,0.12); color:var(--sand); font-size:15px; line-height:1;
+    display:flex; align-items:center; justify-content:center; padding:0;
+  }
+  #imageNavChip .nav-arrow:disabled{opacity:0.3; cursor:default;}
 
   #camSwitchBtn{position:absolute; bottom:12px; right:12px;}
 
@@ -251,6 +265,10 @@
       <div class="brand-text">Đếm Tôm Giống<small>v2 · Adaptive + Watershed</small></div>
     </div>
     <div class="top-actions">
+      <div class="icon-btn" id="uploadBtn" title="Tải ảnh lên đếm">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+      </div>
+      <input type="file" id="imageInput" accept="image/*" multiple style="display:none;">
       <div class="icon-btn" id="historyBtn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></svg>
       </div>
@@ -275,6 +293,11 @@
     </div>
 
     <div id="densityChip">Mật độ: —</div>
+    <div id="imageNavChip" style="display:none;">
+      <button class="nav-arrow" id="prevImgBtn">‹</button>
+      <span id="imageNavLabel">Ảnh 1/1</span>
+      <button class="nav-arrow" id="nextImgBtn">›</button>
+    </div>
     <div id="statusChip"><div class="dot"></div><span id="statusText">Đang khởi động…</span></div>
 
     <div class="icon-btn" id="camSwitchBtn">
@@ -468,6 +491,10 @@
     displayCount: 0,
     lastBlobs: [],
     recentTotals: [],
+    inputMode: 'camera',        // 'camera' | 'image'
+    imageQueue: [],              // [{url}]
+    imageIndex: 0,
+    currentImgEl: null,
     history: [],                // {count, time}
   };
 
@@ -484,6 +511,12 @@
   const countValueEl = document.getElementById('countValue');
   const countSubEl = document.getElementById('countSub');
   const densityChip = document.getElementById('densityChip');
+  const imageNavChip = document.getElementById('imageNavChip');
+  const imageNavLabel = document.getElementById('imageNavLabel');
+  const prevImgBtn = document.getElementById('prevImgBtn');
+  const nextImgBtn = document.getElementById('nextImgBtn');
+  const uploadBtn = document.getElementById('uploadBtn');
+  const imageInput = document.getElementById('imageInput');
   const statusChip = document.getElementById('statusChip');
   const statusText = document.getElementById('statusText');
   const permOverlay = document.getElementById('permOverlay');
@@ -586,10 +619,6 @@
   }
 
   permRetryBtn.onclick = startCamera;
-  camSwitchBtn.onclick = ()=>{
-    state.facingMode = state.facingMode === 'environment' ? 'user' : 'environment';
-    startCamera();
-  };
 
   function resizeCanvases(){
     const rect = outCanvas.parentElement.getBoundingClientRect();
@@ -817,8 +846,8 @@
   }
 
   function runDetection(sourceEl){
-    const vw = sourceEl.videoWidth || sourceEl.width;
-    const vh = sourceEl.videoHeight || sourceEl.height;
+    const vw = sourceEl.videoWidth || sourceEl.naturalWidth || sourceEl.width;
+    const vh = sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height;
     if(!vw || !vh) return null;
     const scale = PROC_W / vw;
     const pw = PROC_W;
@@ -886,9 +915,9 @@
   const PROCESS_INTERVAL = 280;
 
   function renderLoop(ts){
-    if(!state.live) return;
+    if(!state.live || state.inputMode !== 'camera') return;
     if(!video.videoWidth){ requestAnimationFrame(renderLoop); return; }
-    drawVideoCover();
+    drawSourceCover(video, video.videoWidth, video.videoHeight, state.facingMode === 'user');
     if(!lastProcessTime || ts - lastProcessTime >= PROCESS_INTERVAL){
       lastProcessTime = ts;
       const res = runDetection(video);
@@ -906,16 +935,38 @@
     requestAnimationFrame(renderLoop);
   }
 
+  // Process a single static image (upload mode) — one-shot detection, no continuous loop
+  function processCurrentImage(){
+    const img = state.currentImgEl;
+    if(!img) return;
+    drawSourceCover(img, img.naturalWidth, img.naturalHeight, false);
+    const res = runDetection(img);
+    if(res){
+      state._lastProc = res;
+      state.lastBlobs = res.annotated;
+      const total = res.annotated.reduce((s,b)=>s+b.count,0);
+      state.currentCount = total;
+      state.recentTotals = [total]; // reset smoothing so a single photo shows its true count
+      updateCountDisplay();
+      updateDensityChip(res.density);
+    }
+    if(state.showOverlay) drawOverlay();
+  }
+
   function pushRecentTotal(t){
     state.recentTotals.push(t);
     if(state.recentTotals.length>5) state.recentTotals.shift();
   }
 
   function updateCountDisplay(){
-    const smoothed = state.smoothCount ? Math.round(median(state.recentTotals)) : state.currentCount;
+    const smoothed = (state.smoothCount && state.inputMode==='camera') ? Math.round(median(state.recentTotals)) : state.currentCount;
     state.displayCount = smoothed;
     countValueEl.textContent = smoothed;
-    countSubEl.textContent = state.smoothCount ? 'trung vị 5 khung' : 'khung hiện tại';
+    if(state.inputMode === 'image'){
+      countSubEl.textContent = 'Ảnh ' + (state.imageIndex+1) + '/' + state.imageQueue.length;
+    } else {
+      countSubEl.textContent = state.smoothCount ? 'trung vị 5 khung' : 'khung hiện tại';
+    }
   }
 
   function updateDensityChip(density){
@@ -927,21 +978,21 @@
     }
   }
 
-  function drawVideoCover(){
+  function drawSourceCover(sourceEl, vw, vh, mirror){
     const cw = outCanvas.width, ch = outCanvas.height;
-    const vw = video.videoWidth, vh = video.videoHeight;
+    if(!vw || !vh) return;
     const scale = Math.max(cw/vw, ch/vh);
     const dw = vw*scale, dh = vh*scale;
     const dx = (cw-dw)/2, dy = (ch-dh)/2;
     outCtx.save();
-    if(state.facingMode === 'user'){
+    if(mirror){
       outCtx.translate(cw,0); outCtx.scale(-1,1);
-      outCtx.drawImage(video, cw-dw-dx, dy, dw, dh);
+      outCtx.drawImage(sourceEl, cw-dw-dx, dy, dw, dh);
     } else {
-      outCtx.drawImage(video, dx, dy, dw, dh);
+      outCtx.drawImage(sourceEl, dx, dy, dw, dh);
     }
     outCtx.restore();
-    state._lastDraw = {cw,ch,vw,vh,scale,dx,dy};
+    state._lastDraw = {cw,ch,vw,vh,scale,dx,dy,mirror};
   }
 
   function drawOverlay(){
@@ -956,7 +1007,7 @@
         const vx = seed.x * proc.scaleBack;
         const vy = seed.y * proc.scaleBack;
         let cx;
-        if(state.facingMode === 'user'){
+        if(draw.mirror){
           cx = draw.cw - (vx*draw.scale + draw.dx);
         } else {
           cx = vx*draw.scale + draw.dx;
@@ -972,7 +1023,7 @@
       if(isCluster && b.seeds.length){
         const first = b.seeds[0];
         const vx = first.x * proc.scaleBack, vy = first.y * proc.scaleBack;
-        let cx = state.facingMode === 'user' ? draw.cw - (vx*draw.scale+draw.dx) : vx*draw.scale+draw.dx;
+        let cx = draw.mirror ? draw.cw - (vx*draw.scale+draw.dx) : vx*draw.scale+draw.dx;
         const cy = vy*draw.scale + draw.dy;
         outCtx.font = '600 11px IBM Plex Mono, monospace';
         outCtx.fillStyle = 'rgba(245,166,35,0.95)';
@@ -996,6 +1047,15 @@
     }
   }
   captureBtn.onclick = ()=>{
+    if(state.inputMode === 'image'){
+      saveCurrentToHistory();
+      if(state.imageIndex < state.imageQueue.length-1){
+        loadImageAtIndex(state.imageIndex+1);
+      } else {
+        setStatus('frozen', 'Đã đếm hết danh sách ảnh');
+      }
+      return;
+    }
     if(state.live){ state.live = false; updateCaptureBtnUI(); }
     else { state.live = true; updateCaptureBtnUI(); requestAnimationFrame(renderLoop); }
   };
@@ -1008,7 +1068,95 @@
       singleAreaSlider.value = Math.min(400, Math.round(m));
       singleAreaVal.textContent = Math.round(m) + ' px²';
     }
+    afterSettingsChange();
   };
+
+  // Re-run detection on the current still image whenever a setting changes
+  function afterSettingsChange(){
+    if(state.inputMode === 'image' && state.currentImgEl){ processCurrentImage(); }
+  }
+
+  // ==================== Upload / image mode ====================
+  uploadBtn.onclick = ()=>{ imageInput.click(); };
+
+  imageInput.onchange = ()=>{
+    const files = Array.from(imageInput.files || []).filter(f=>f.type.startsWith('image/'));
+    if(!files.length) return;
+    // release any previous object URLs
+    state.imageQueue.forEach(q=>{ try{ URL.revokeObjectURL(q.url); }catch(e){} });
+    state.imageQueue = files.map(f=>({ url: URL.createObjectURL(f), name: f.name }));
+    state.imageIndex = 0;
+    enterImageMode();
+    loadImageAtIndex(0);
+    imageInput.value = '';
+  };
+
+  function enterImageMode(){
+    state.inputMode = 'image';
+    state.live = false;
+    document.getElementById('stage').classList.add('image-mode');
+    imageNavChip.style.display = state.imageQueue.length > 1 ? 'flex' : 'none';
+    captureBtnText.textContent = 'Lưu & ảnh tiếp theo';
+    captureBtn.classList.remove('is-live');
+    saveHistBtn.style.display = 'none';
+    camSwitchBtn.title = 'Quay lại camera trực tiếp';
+    camSwitchBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M15 9l-6 6M9 9l6 6"/></svg>';
+    setStatus('frozen', 'Chế độ ảnh tải lên');
+  }
+
+  function exitImageMode(){
+    state.imageQueue.forEach(q=>{ try{ URL.revokeObjectURL(q.url); }catch(e){} });
+    state.imageQueue = [];
+    state.currentImgEl = null;
+    state.inputMode = 'camera';
+    state.live = true;
+    document.getElementById('stage').classList.remove('image-mode');
+    imageNavChip.style.display = 'none';
+    saveHistBtn.style.display = 'flex';
+    camSwitchBtn.title = '';
+    camSwitchBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/></svg>';
+    state.recentTotals = [];
+    updateCaptureBtnUI();
+    requestAnimationFrame(renderLoop);
+  }
+
+  camSwitchBtn.onclick = ()=>{
+    if(state.inputMode === 'image'){
+      exitImageMode();
+    } else {
+      state.facingMode = state.facingMode === 'environment' ? 'user' : 'environment';
+      startCamera();
+    }
+  };
+
+  function loadImageAtIndex(i){
+    if(i<0 || i>=state.imageQueue.length) return;
+    state.imageIndex = i;
+    const img = new Image();
+    img.onload = ()=>{
+      state.currentImgEl = img;
+      processCurrentImage();
+      updateImageNavUI();
+    };
+    img.src = state.imageQueue[i].url;
+  }
+
+  function updateImageNavUI(){
+    const total = state.imageQueue.length;
+    imageNavLabel.textContent = 'Ảnh ' + (state.imageIndex+1) + '/' + total;
+    prevImgBtn.disabled = state.imageIndex <= 0;
+    nextImgBtn.disabled = state.imageIndex >= total-1;
+    captureBtnText.textContent = state.imageIndex >= total-1 ? 'Lưu (ảnh cuối)' : 'Lưu & ảnh tiếp theo';
+  }
+
+  prevImgBtn.onclick = ()=>{ if(state.imageIndex>0) loadImageAtIndex(state.imageIndex-1); };
+  nextImgBtn.onclick = ()=>{ if(state.imageIndex < state.imageQueue.length-1) loadImageAtIndex(state.imageIndex+1); };
+
+  function saveCurrentToHistory(){
+    const entry = {count: state.displayCount || state.currentCount, time: new Date()};
+    state.history.unshift(entry);
+    flashSave();
+  }
 
   // ==================== Settings wiring ====================
   modeSeg.querySelectorAll('button').forEach(btn=>{
@@ -1016,6 +1164,7 @@
       modeSeg.querySelectorAll('button').forEach(b=>b.classList.remove('active'));
       btn.classList.add('active');
       state.mode = btn.dataset.mode;
+      afterSettingsChange();
     };
   });
 
@@ -1026,23 +1175,27 @@
       state.threshMethod = btn.dataset.method;
       adaptiveField.style.display = state.threshMethod==='adaptive' ? 'block' : 'none';
       globalField.style.display = state.threshMethod==='global' ? 'block' : 'none';
+      afterSettingsChange();
     };
   });
 
   adaptiveCSlider.oninput = ()=>{
     state.adaptiveC = parseInt(adaptiveCSlider.value,10);
     adaptiveCVal.textContent = state.adaptiveC;
+    afterSettingsChange();
   };
   thresholdSlider.oninput = ()=>{
     state.threshold = parseInt(thresholdSlider.value,10);
     thresholdVal.textContent = state.threshold;
+    afterSettingsChange();
   };
   minAreaSlider.oninput = ()=>{
     state.minArea = parseInt(minAreaSlider.value,10);
     minAreaVal.textContent = state.minArea + ' px²';
+    afterSettingsChange();
   };
-  morphToggle.onchange = ()=>{ state.morphCleanup = morphToggle.checked; };
-  bubbleToggle.onchange = ()=>{ state.bubbleFilter = bubbleToggle.checked; };
+  morphToggle.onchange = ()=>{ state.morphCleanup = morphToggle.checked; afterSettingsChange(); };
+  bubbleToggle.onchange = ()=>{ state.bubbleFilter = bubbleToggle.checked; afterSettingsChange(); };
 
   splitSeg.querySelectorAll('button').forEach(btn=>{
     btn.onclick = ()=>{
@@ -1052,6 +1205,7 @@
       const show = state.splitMethod !== 'off';
       singleAreaField.style.opacity = show ? '1' : '0.4';
       singleAreaField.style.pointerEvents = show ? 'auto' : 'none';
+      afterSettingsChange();
     };
   });
 
@@ -1059,9 +1213,10 @@
     const v = parseInt(singleAreaSlider.value,10);
     state.singleArea = v;
     singleAreaVal.textContent = v === 0 ? 'Tự động' : (v + ' px²');
+    afterSettingsChange();
   };
   smoothToggle.onchange = ()=>{ state.smoothCount = smoothToggle.checked; updateCountDisplay(); };
-  overlayToggle.onchange = ()=>{ state.showOverlay = overlayToggle.checked; };
+  overlayToggle.onchange = ()=>{ state.showOverlay = overlayToggle.checked; afterSettingsChange(); if(state.inputMode!=='image'){ /* live loop will redraw next frame */ } };
 
   resetSettingsBtn.onclick = ()=>{
     state.mode='dark-on-light'; state.threshMethod='adaptive'; state.adaptiveC=8; state.threshold=120;
@@ -1078,6 +1233,7 @@
     singleAreaField.style.opacity='1'; singleAreaField.style.pointerEvents='auto';
     singleAreaSlider.value=0; singleAreaVal.textContent='Tự động';
     smoothToggle.checked=true; overlayToggle.checked=true;
+    afterSettingsChange();
   };
 
   // ==================== History / batch ====================
